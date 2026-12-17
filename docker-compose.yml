@@ -1,0 +1,20 @@
+# Local database only. Port 5433 so it never clashes with a Postgres already on 5432.
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: alcovia
+      POSTGRES_PASSWORD: alcovia
+      POSTGRES_DB: alcovia
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - alcovia_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U alcovia -d alcovia"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  alcovia_pgdata:

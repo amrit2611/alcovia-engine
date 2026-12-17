@@ -1,0 +1,317 @@
+// RULE 1: no column here uses @default(now()) or @updatedAt. Those read the real
+// clock and would ignore our demo offset. Because there is no default, TypeScript
+// refuses to compile an insert that forgets to pass a time from lib/clock.ts.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────── Enums ─────────────
+
+enum Stage {
+  FORM_PENDING // link sent, waiting for the parent to fill the form
+  APP_LOGIN_PENDING // form done, waiting for the first app login
+  ACTIVE // student has logged in
+}
+
+enum TriggerSource {
+  RAZORPAY
+  TRIAL
+}
+
+enum RecipientRole {
+  PARENT
+  STUDENT
+  CRO
+}
+
+enum Channel {
+  WHATSAPP
+  SMS
+  EMAIL
+}
+
+/// PHONE = WhatsApp first, then SMS. EMAIL runs alongside it, independently.
+enum Lane {
+  PHONE
+  EMAIL
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  DONE
+  FAILED
+  CANCELLED
+}
+
+enum NotificationStatus {
+  PENDING
+  SENDING
+  SENT
+  FAILED
+  CANCELLED
+}
+
+enum AttemptStatus {
+  STARTED
+  DELIVERED
+  FAILED
+  ABANDONED // worker died mid-send; the message went back in line
+}
+
+// ───────────── Clock and settings ─────────────
+
+/// Single row (id = 1). now = real time + offsetMs.
+model SystemClock {
+  id       Int    @id @default(1)
+  offsetMs BigInt @default(0) @map("offset_ms")
+
+  @@map("system_clock")
+}
+
+/// Single row (id = 1). Everything here is editable in admin.
+model EngineConfig {
+  id                 Int    @id @default(1)
+  timezone           String @default("Asia/Kolkata")
+  /// Minutes after midnight, local time. 1200 = 20:00, 480 = 08:00.
+  quietStartMinute   Int    @default(1200) @map("quiet_start_minute")
+  quietEndMinute     Int    @default(480) @map("quiet_end_minute")
+  reminderGapMinutes Int    @default(240) @map("reminder_gap_minutes")
+  maxReminders       Int    @default(3) @map("max_reminders")
+
+  @@map("engine_config")
+}
+
+/// "In stage S, once N reminders have gone out, message this role and/or flag the student."
+model EscalationRule {
+  id             String         @id @default(uuid())
+  stage          Stage
+  afterReminders Int            @map("after_reminders")
+  notifyRole     RecipientRole? @map("notify_role")
+  templateKey    String?        @map("template_key")
+  flagAttention  Boolean        @default(false) @map("flag_attention")
+  enabled        Boolean        @default(true)
+
+  @@map("escalation_rules")
+}
+
+/// One wording per message type per channel, e.g. ("form_link", WHATSAPP).
+model MessageTemplate {
+  id      String  @id @default(uuid())
+  key     String
+  channel Channel
+  subject String? // email only
+  body    String // with {{placeholders}}
+
+  @@unique([key, channel])
+  @@map("message_templates")
+}
+
+// ───────────── People ─────────────
+
+/// The Alcovia staff member who looks after a student.
+model Cro {
+  id       String    @id @default(uuid())
+  name     String
+  phone    String
+  email    String    @unique
+  students Student[]
+
+  @@map("cros")
+}
+
+model Student {
+  id             String   @id @default(uuid())
+  stage          Stage    @default(FORM_PENDING)
+  stageEnteredAt DateTime @map("stage_entered_at") @db.Timestamptz(3)
+
+  parentName  String? @map("parent_name")
+  parentPhone String  @map("parent_phone")
+  parentEmail String? @map("parent_email")
+
+  /// A payment tells us only about the parent. The form fills these in.
+  studentName  String? @map("student_name")
+  studentPhone String? @map("student_phone")
+  studentEmail String? @map("student_email")
+  grade        String?
+  formData     Json?   @map("form_data")
+
+  paused          Boolean @default(false)
+  needsAttention  Boolean @default(false) @map("needs_attention")
+  attentionReason String? @map("attention_reason")
+
+  croId     String?  @map("cro_id")
+  cro       Cro?     @relation(fields: [croId], references: [id])
+  createdAt DateTime @map("created_at") @db.Timestamptz(3)
+
+  triggers      Trigger[]
+  events        StudentEvent[]
+  formTokens    FormToken[]
+  jobs          Job[]
+  notifications Notification[]
+  answers       QuestionResponse[]
+
+  @@index([stage])
+  @@map("students")
+}
+
+/// RULE 3: the UNIQUE key is the lock. Two copies of one webhook both try to
+/// insert; Postgres lets one through, and only that one creates the student.
+model Trigger {
+  id         String        @id @default(uuid())
+  key        String        @unique // "razorpay:<payment_id>" or "trial:<request_id>"
+  source     TriggerSource
+  payload    Json
+  studentId  String?       @map("student_id")
+  student    Student?      @relation(fields: [studentId], references: [id])
+  receivedAt DateTime      @map("received_at") @db.Timestamptz(3)
+
+  @@index([studentId])
+  @@map("triggers")
+}
+
+/// The student timeline. RULE 4: a stage change and its event share one transaction.
+model StudentEvent {
+  id        String   @id @default(uuid())
+  studentId String   @map("student_id")
+  student   Student  @relation(fields: [studentId], references: [id])
+  type      String // "trigger.received", "stage.changed", "admin.paused" ...
+  fromStage Stage?   @map("from_stage")
+  toStage   Stage?   @map("to_stage")
+  actor     String   @default("system")
+  data      Json?
+  createdAt DateTime @map("created_at") @db.Timestamptz(3)
+
+  @@index([studentId, createdAt])
+  @@map("student_events")
+}
+
+/// RULE 8: only the SHA-256 hash is kept. A leaked database gives no working links.
+model FormToken {
+  id        String    @id @default(uuid())
+  studentId String    @map("student_id")
+  student   Student   @relation(fields: [studentId], references: [id])
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(3)
+  createdAt DateTime  @map("created_at") @db.Timestamptz(3)
+
+  @@index([studentId])
+  @@map("form_tokens")
+}
+
+// ───────────── Queue and outbox ─────────────
+
+/// "Do this at that time", e.g. send reminder 2. This table is our queue.
+model Job {
+  id        String    @id @default(uuid())
+  type      String
+  dedupeKey String    @unique @map("dedupe_key") // e.g. "reminder:<student>:FORM_PENDING:2"
+  payload   Json      @default("{}")
+  status    JobStatus @default(PENDING)
+  runAt     DateTime  @map("run_at") @db.Timestamptz(3)
+  attempts  Int       @default(0)
+  /// When and by whom it was claimed. Too old while RUNNING = the worker crashed.
+  lockedAt  DateTime? @map("locked_at") @db.Timestamptz(3)
+  lockedBy  String?   @map("locked_by")
+  lastError String?   @map("last_error")
+  studentId String?   @map("student_id")
+  student   Student?  @relation(fields: [studentId], references: [id])
+  createdAt DateTime  @map("created_at") @db.Timestamptz(3)
+
+  @@index([status, runAt])
+  @@index([studentId])
+  @@map("jobs")
+}
+
+/// The outbox: one message to one person on one lane. Its id never changes across
+/// retries or the SMS fallback, so the provider can spot a repeat.
+model Notification {
+  id            String             @id @default(uuid())
+  dedupeKey     String             @unique @map("dedupe_key")
+  studentId     String             @map("student_id")
+  student       Student            @relation(fields: [studentId], references: [id])
+  recipient     RecipientRole
+  lane          Lane
+  channel       Channel // what the next attempt uses; WHATSAPP can become SMS
+  toAddress     String             @map("to_address")
+  templateKey   String             @map("template_key")
+  /// Values for the template. Never put a raw form link here (RULE 8).
+  variables     Json               @default("{}")
+  status        NotificationStatus @default(PENDING)
+  nextAttemptAt DateTime           @map("next_attempt_at") @db.Timestamptz(3)
+  lockedAt      DateTime?          @map("locked_at") @db.Timestamptz(3)
+  lockedBy      String?            @map("locked_by")
+  sentAt        DateTime?          @map("sent_at") @db.Timestamptz(3)
+  lastError     String?            @map("last_error")
+  createdAt     DateTime           @map("created_at") @db.Timestamptz(3)
+  attempts      DeliveryAttempt[]
+
+  @@index([status, nextAttemptAt])
+  @@index([studentId])
+  @@map("notifications")
+}
+
+/// RULE 6: every single try is saved, including failures.
+model DeliveryAttempt {
+  id             String        @id @default(uuid())
+  notificationId String        @map("notification_id")
+  notification   Notification  @relation(fields: [notificationId], references: [id])
+  attemptNo      Int           @map("attempt_no") // 1, 2, 3 ... across all channels
+  channel        Channel
+  status         AttemptStatus @default(STARTED)
+  error          String?
+  startedAt      DateTime      @map("started_at") @db.Timestamptz(3)
+  finishedAt     DateTime?     @map("finished_at") @db.Timestamptz(3)
+
+  @@unique([notificationId, attemptNo])
+  @@map("delivery_attempts")
+}
+
+/// Pretends to be the outside WhatsApp/SMS/email company, so it has no foreign key.
+/// notificationId is the primary key: a second delivery of the same id is ignored.
+model MockProviderDelivery {
+  notificationId String   @id @map("notification_id")
+  channel        Channel
+  toAddress      String   @map("to_address")
+  subject        String?
+  body           String
+  deliveredAt    DateTime @map("delivered_at") @db.Timestamptz(3)
+
+  @@map("mock_provider_deliveries")
+}
+
+// ───────────── Question engine ─────────────
+
+/// Saving in admin adds a new version; the highest version is live. Old answers
+/// keep pointing at the exact questions the student saw.
+model QuestionSet {
+  id        String             @id @default(uuid())
+  version   Int                @unique
+  questions Json
+  rules     Json
+  createdAt DateTime           @map("created_at") @db.Timestamptz(3)
+  responses QuestionResponse[]
+
+  @@map("question_sets")
+}
+
+model QuestionResponse {
+  id            String      @id @default(uuid())
+  studentId     String      @map("student_id")
+  student       Student     @relation(fields: [studentId], references: [id])
+  questionSetId String      @map("question_set_id")
+  questionSet   QuestionSet @relation(fields: [questionSetId], references: [id])
+  answers       Json
+  result        Json? // what the rules worked out
+  createdAt     DateTime    @map("created_at") @db.Timestamptz(3)
+
+  @@index([studentId])
+  @@map("question_responses")
+}
