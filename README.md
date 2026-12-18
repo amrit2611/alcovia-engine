@@ -1,11 +1,10 @@
 # Alcovia onboarding engine
 
-Needs Node 20.19+ and Docker.
+Needs Node 20.19+ and a Postgres database (we use Neon). Put its connection string in `.env`.
 
 ```bash
 cp .env.example .env
 npm install
-npm run db:up        # Postgres on port 5433
 npm run db:migrate
 npm run dev
 ```

@@ -9,7 +9,6 @@
     "lint": "eslint",
     "postinstall": "prisma generate",
     "typecheck": "tsc --noEmit",
-    "db:up": "docker compose up -d --wait",
     "db:migrate": "prisma migrate dev",
     "db:studio": "prisma studio"
   },
