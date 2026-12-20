@@ -5,10 +5,9 @@ import { randomUUID } from "node:crypto";
 import { afterAll, expect, test } from "vitest";
 import { prisma } from "../lib/db";
 import { runTick } from "../lib/worker";
+import { cleanUp, ist, later } from "./helpers";
 
 const ids: string[] = [];
-const ist = (time: string, day = "07") => new Date(`2030-01-${day}T${time}:00+05:30`);
-const later = (date: Date, minutes: number) => new Date(date.getTime() + minutes * 60_000);
 
 /** A student with one job: send the parent a welcome message at `at`. */
 async function setup(phone: string, at: Date) {
@@ -50,17 +49,7 @@ async function runToEnd(studentId: string, start: Date) {
   }
 }
 
-afterAll(async () => {
-  const where = { studentId: { in: ids } };
-  const messages = await prisma.notification.findMany({ where, select: { id: true } });
-  await prisma.mockProviderDelivery.deleteMany({ where: { notificationId: { in: messages.map((m) => m.id) } } });
-  await prisma.deliveryAttempt.deleteMany({ where: { notification: where } });
-  await prisma.notification.deleteMany({ where });
-  await prisma.job.deleteMany({ where });
-  await prisma.studentEvent.deleteMany({ where });
-  await prisma.student.deleteMany({ where: { id: { in: ids } } });
-  await prisma.$disconnect();
-});
+afterAll(() => cleanUp(ids));
 
 test("two workers on one due job send one message", async () => {
   const id = await setup("+919800000001", ist("12:00"));

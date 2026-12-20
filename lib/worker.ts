@@ -9,9 +9,11 @@ import { randomUUID } from "node:crypto";
 import { type Job, Prisma, type RecipientRole } from "@/generated/prisma/client";
 import { now } from "./clock";
 import { prisma } from "./db";
+import { APP_URL, createFormLink } from "./form-links";
 import { queueMessage } from "./outbox";
 import { deliver } from "./provider";
-import { type QuietHoursConfig, nextAllowedSend } from "./quiet-hours";
+import { nextAllowedSend } from "./quiet-hours";
+import { type Config, type Handler, flagStudent, startStage, sendReminder } from "./stages";
 
 const RETRY_MINUTES = [1, 5, 15];
 const STUCK_MS = 5 * 60_000;
@@ -27,19 +29,15 @@ export type TickOptions = {
   afterSend?: () => void;
 };
 
-async function quietHours(): Promise<QuietHoursConfig> {
-  const row = await prisma.engineConfig.findUnique({ where: { id: 1 } });
-  return row ?? { timezone: "Asia/Kolkata", quietStartMinute: 1200, quietEndMinute: 480 };
-}
+const DEFAULTS: Config = {
+  timezone: "Asia/Kolkata",
+  quietStartMinute: 1200,
+  quietEndMinute: 480,
+  reminderGapMinutes: 240,
+  maxReminders: 3,
+};
 
 const retryAt = (at: Date, failures: number) => new Date(at.getTime() + RETRY_MINUTES[failures - 1] * 60_000);
-
-async function flagStudent(tx: Prisma.TransactionClient, studentId: string, reason: string, at: Date) {
-  // Appends in SQL, so two failures at the same moment keep both reasons.
-  await tx.$executeRaw`UPDATE students SET needs_attention = true,
-    attention_reason = concat_ws('. ', attention_reason, ${reason}::text) WHERE id = ${studentId}`;
-  await tx.studentEvent.create({ data: { studentId, type: "attention.flagged", data: { reason }, createdAt: at } });
-}
 
 // ───────────── Crash recovery ─────────────
 
@@ -79,21 +77,21 @@ async function claimNotification(at: Date, worker: string, studentIds?: string[]
     WHERE id = (SELECT id FROM notifications WHERE status = 'PENDING' AND next_attempt_at <= ${at} ${allowed(studentIds)}
                 ORDER BY next_attempt_at LIMIT 1 FOR UPDATE SKIP LOCKED)
     RETURNING id`;
-  return rows[0] ? prisma.notification.findUnique({ where: { id: rows[0].id }, include: { attempts: true } }) : null;
+  return rows[0] ? prisma.notification.findUnique({ where: { id: rows[0].id }, include: { attempts: true, student: true } }) : null;
 }
 
 // ───────────── Jobs ─────────────
 
-type Handler = (tx: Prisma.TransactionClient, job: Job, at: Date, config: QuietHoursConfig) => Promise<void>;
-
 const handlers: Record<string, Handler> = {
+  start_stage: startStage,
+  reminder: sendReminder,
   async send_message(tx, job, at, config) {
     const p = job.payload as { recipient: RecipientRole; templateKey: string; variables?: Record<string, string> };
     await queueMessage(tx, { ...p, studentId: job.studentId!, dedupeKey: job.dedupeKey }, at, config);
   },
 };
 
-async function runJob(job: Job, at: Date, config: QuietHoursConfig) {
+async function runJob(job: Job, at: Date, config: Config) {
   const mine = { id: job.id, status: "RUNNING" as const, lockedBy: job.lockedBy };
   try {
     // The job's work and "DONE" are saved together: a crash in between saves neither.
@@ -133,9 +131,30 @@ const fill = (text: string, values: Record<string, string>) =>
 
 type Claimed = NonNullable<Awaited<ReturnType<typeof claimNotification>>>;
 
-async function sendNotification(n: Claimed, at: Date, config: QuietHoursConfig, afterSend?: () => void) {
+/** Everything a template may use. Looked up at the moment of sending. */
+async function templateValues(n: Claimed, template: string, at: Date): Promise<Record<string, string>> {
+  const s = n.student;
+  const values: Record<string, string> = {
+    parent_name: s.parentName ?? "the parent",
+    parent_phone: s.parentPhone,
+    student_name: s.studentName ?? "the student",
+    app_link: `${APP_URL}/app/${s.id}`,
+    ...(n.variables as Record<string, string>),
+  };
+  // RULE 8: only the hash is saved, so each try makes a fresh link. Parents only.
+  if (n.recipient === "PARENT" && template.includes("{{form_link}}")) values.form_link = await createFormLink(s.id, at);
+  return values;
+}
+
+async function sendNotification(n: Claimed, at: Date, config: Config, afterSend?: () => void) {
   const mine = { id: n.id, status: "SENDING" as const, lockedBy: n.lockedBy };
   const free = { lockedAt: null, lockedBy: null };
+
+  // The parent filled the form while this was waiting: do not chase them for it.
+  if (n.stage && n.stage !== n.student.stage) {
+    await prisma.notification.updateMany({ where: mine, data: { ...free, status: "CANCELLED" } });
+    return;
+  }
 
   // RULE 2 is checked at the moment of sending, so retries obey it too.
   const allowedAt = nextAllowedSend(at, config);
@@ -153,7 +172,7 @@ async function sendNotification(n: Claimed, at: Date, config: QuietHoursConfig, 
   try {
     const template = await prisma.messageTemplate.findUnique({ where: { key_channel: { key: n.templateKey, channel: n.channel } } });
     if (!template) throw new Error(`no ${n.channel} template called ${n.templateKey}`);
-    const values = n.variables as Record<string, string>;
+    const values = await templateValues(n, template.body, at);
     const subject = template.subject && fill(template.subject, values);
     await deliver({ notificationId: n.id, channel: n.channel, toAddress: n.toAddress, subject, body: fill(template.body, values) }, at);
   } catch (e) {
@@ -184,7 +203,7 @@ async function sendNotification(n: Claimed, at: Date, config: QuietHoursConfig, 
     if (!saved.count) return;
     await finishAttempt();
     if (data.status === "FAILED") {
-      await flagStudent(tx, n.studentId, `Could not reach ${n.recipient} by ${n.lane.toLowerCase()} (${n.templateKey})`, at);
+      await flagStudent(tx, n.studentId, `Could not reach ${n.recipient} by ${n.lane.toLowerCase()}`, at);
     }
   }, TX);
 }
@@ -193,7 +212,7 @@ async function sendNotification(n: Claimed, at: Date, config: QuietHoursConfig, 
 
 export async function runTick({ clock = now, studentIds, afterSend }: TickOptions = {}) {
   const worker = randomUUID();
-  const config = await quietHours();
+  const config = (await prisma.engineConfig.findUnique({ where: { id: 1 } })) ?? DEFAULTS;
   await recoverStuck(await clock(), studentIds);
 
   let jobs = 0;

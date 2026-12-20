@@ -2,7 +2,7 @@
 // Call this inside a transaction, so "we decided to send" is saved together with
 // whatever caused it.
 
-import type { Prisma, RecipientRole } from "@/generated/prisma/client";
+import type { Prisma, RecipientRole, Stage } from "@/generated/prisma/client";
 import { type QuietHoursConfig, nextAllowedSend } from "./quiet-hours";
 
 export type NewMessage = {
@@ -10,6 +10,8 @@ export type NewMessage = {
   recipient: RecipientRole;
   templateKey: string;
   variables?: Record<string, string>;
+  /** Only send while the student is still in this stage. */
+  stage?: Stage;
   /** Same key twice = still one message. */
   dedupeKey: string;
 };
@@ -35,6 +37,7 @@ export async function queueMessage(tx: Prisma.TransactionClient, message: NewMes
       studentId: student.id,
       recipient: message.recipient,
       templateKey: message.templateKey,
+      stage: message.stage,
       variables: { name: to.name ?? "there", ...message.variables },
       nextAttemptAt: nextAllowedSend(at, config),
       createdAt: at,

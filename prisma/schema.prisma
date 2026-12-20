@@ -242,6 +242,8 @@ model Notification {
   channel       Channel // what the next attempt uses; WHATSAPP can become SMS
   toAddress     String             @map("to_address")
   templateKey   String             @map("template_key")
+  /// If set, the message is cancelled once the student has left this stage.
+  stage         Stage?
   /// Values for the template. Never put a raw form link here (RULE 8).
   variables     Json               @default("{}")
   status        NotificationStatus @default(PENDING)

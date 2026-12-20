@@ -4,6 +4,7 @@
 import type { Prisma, TriggerSource } from "@/generated/prisma/client";
 import { now } from "./clock";
 import { prisma } from "./db";
+import { queueStageStart } from "./stages";
 
 export type TriggerInput = {
   key: string; // "razorpay:<payment_id>" or "trial:<request_id>"
@@ -34,8 +35,8 @@ export function normalisePhone(raw: unknown): string | null {
   return null;
 }
 
-export async function handleTrigger(input: TriggerInput): Promise<TriggerResult> {
-  const at = await now();
+export async function handleTrigger(input: TriggerInput, time?: Date): Promise<TriggerResult> {
+  const at = time ?? (await now()); // tests pass their own time
 
   return prisma.$transaction(
     async (tx) => {
@@ -87,8 +88,12 @@ export async function handleTrigger(input: TriggerInput): Promise<TriggerResult>
       }
       const flagged = reasons.length > 0;
 
+      // The staff member with the fewest students looks after this one.
+      const cro = await tx.cro.findFirst({ orderBy: { students: { _count: "asc" } } });
+
       const student = await tx.student.create({
         data: {
+          croId: cro?.id,
           parentPhone: input.parentPhone,
           parentName: input.parentName,
           parentEmail: input.parentEmail,
@@ -102,6 +107,7 @@ export async function handleTrigger(input: TriggerInput): Promise<TriggerResult>
       await tx.studentEvent.create({
         data: { ...event, studentId: student.id, toStage: student.stage, data: { key: input.key, flags: reasons } },
       });
+      await queueStageStart(tx, student.id, student.stage, at); // same transaction: no student without a form link
       return { outcome: "created", studentId: student.id, flagged };
     },
     { maxWait: 10_000, timeout: 20_000 }, // several round trips to a remote database
