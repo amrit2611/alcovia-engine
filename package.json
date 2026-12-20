@@ -11,7 +11,8 @@
     "typecheck": "tsc --noEmit",
     "db:migrate": "prisma migrate dev",
     "db:studio": "prisma studio",
-    "test": "vitest run",
+    "test": "vitest run lib",
+    "test:worker": "vitest run tests --testTimeout=120000 --hookTimeout=60000",
     "fire": "node --env-file=.env scripts/fire-payment.mjs"
   },
   "dependencies": {
